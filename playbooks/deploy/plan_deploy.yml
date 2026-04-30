@@ -1,0 +1,170 @@
+- name: Plan deployment impact
+  hosts: "{{ target }}"
+  gather_facts: no
+
+  tasks:
+    - name: Set repo list
+      ansible.builtin.set_fact:
+        repos: >-
+          {{
+            (
+              selected_repos.split(',') | map('trim') | reject('equalto', '') | list
+              if selected_repos is defined
+              else managed_repos
+            )
+            | difference(excluded_repos | default([]))
+          }}
+
+    - name: Ensure repo list is not empty
+      ansible.builtin.assert:
+        that:
+          - repos | length > 0
+        fail_msg: "No repos selected after exclusions"
+
+    - name: Show planning context
+      ansible.builtin.debug:
+        msg:
+          - "target={{ target }}"
+          - "inventory_hostname={{ inventory_hostname }}"
+          - "bench_path={{ bench_path }}"
+          - "repos={{ repos }}"
+
+    - name: Analyze selected repositories
+      ansible.builtin.shell: |
+        set -u
+        cd "{{ bench_path }}/apps"
+
+        MIGRATE_REQUIRED=0
+        BUILD_REQUIRED=0
+        RESTART_REQUIRED=0
+        CHANGED_REPOS=""
+        DIRTY_REPOS=""
+        MISSING_REPOS=""
+
+        for app in {{ repos | map('quote') | join(' ') }}; do
+          echo "==== ${app} ===="
+
+          if [ ! -d "${app}" ]; then
+            echo "REPO_EXISTS=NO"
+            echo "GIT_REPO=NO"
+            echo "STATUS=MISSING_DIRECTORY"
+            MISSING_REPOS="${MISSING_REPOS}${app},"
+            echo
+            continue
+          fi
+
+          if [ ! -d "${app}/.git" ]; then
+            echo "REPO_EXISTS=YES"
+            echo "GIT_REPO=NO"
+            echo "STATUS=NOT_A_GIT_REPO"
+            echo
+            continue
+          fi
+
+          echo "REPO_EXISTS=YES"
+          echo "GIT_REPO=YES"
+
+          cd "${app}"
+
+          BRANCH="$(git rev-parse --abbrev-ref HEAD 2>/dev/null || echo UNKNOWN)"
+          echo "BRANCH=${BRANCH}"
+
+          REMOTE_NAME=""
+          if git remote get-url upstream >/dev/null 2>&1; then
+            REMOTE_NAME="upstream"
+          elif git remote get-url origin >/dev/null 2>&1; then
+            REMOTE_NAME="origin"
+          fi
+          echo "REMOTE=${REMOTE_NAME:-NONE}"
+
+          if [ -z "${REMOTE_NAME}" ]; then
+            echo "STATUS=NO_REMOTE_FOUND"
+            cd ..
+            echo
+            continue
+          fi
+
+          git fetch "${REMOTE_NAME}" >/dev/null 2>&1 || true
+
+          LOCAL_COMMIT="$(git rev-parse HEAD 2>/dev/null || echo UNKNOWN)"
+          REMOTE_COMMIT="$(git rev-parse ${REMOTE_NAME}/${BRANCH} 2>/dev/null || echo '')"
+
+          echo "LOCAL_COMMIT=${LOCAL_COMMIT}"
+          echo "REMOTE_COMMIT=${REMOTE_COMMIT:-UNAVAILABLE}"
+
+          if [ -n "$(git status --short 2>/dev/null)" ]; then
+            echo "WORKTREE_DIRTY=YES"
+            echo "LOCAL_CHANGES_START"
+            git status --short || true
+            echo "LOCAL_CHANGES_END"
+            DIRTY_REPOS="${DIRTY_REPOS}${app},"
+          else
+            echo "WORKTREE_DIRTY=NO"
+          fi
+
+          if [ -z "${REMOTE_COMMIT}" ]; then
+            echo "REMOTE_TRACKING=UNAVAILABLE"
+            echo "CHANGES_PENDING=UNKNOWN"
+            cd ..
+            echo
+            continue
+          fi
+
+          if [ "${LOCAL_COMMIT}" = "${REMOTE_COMMIT}" ]; then
+            echo "REMOTE_TRACKING=OK"
+            echo "CHANGES_PENDING=NO"
+          else
+            echo "REMOTE_TRACKING=OK"
+            echo "CHANGES_PENDING=YES"
+            RESTART_REQUIRED=1
+            CHANGED_REPOS="${CHANGED_REPOS}${app},"
+
+            echo "PENDING_COMMITS_START"
+            git log --oneline HEAD.."${REMOTE_NAME}/${BRANCH}" || true
+            echo "PENDING_COMMITS_END"
+
+            echo "CHANGED_FILES_START"
+            git diff --name-only HEAD.."${REMOTE_NAME}/${BRANCH}" || true
+            echo "CHANGED_FILES_END"
+
+            CHANGED_FILES="$(git diff --name-only HEAD..${REMOTE_NAME}/${BRANCH} 2>/dev/null || true)"
+
+            if printf '%s\n' "${CHANGED_FILES}" | grep -E '(^|/)(patches/|doctype/|fixtures/|custom/)|(^|/)hooks\.py$|\.json$' >/dev/null 2>&1; then
+              MIGRATE_REQUIRED=1
+              echo "MIGRATE_NEEDED=YES"
+            else
+              echo "MIGRATE_NEEDED=NO"
+            fi
+
+            if printf '%s\n' "${CHANGED_FILES}" | grep -E '(^|/)public/|\.js$|\.css$|\.scss$|\.vue$|\.ts$|\.tsx$|\.jsx$' >/dev/null 2>&1; then
+              BUILD_REQUIRED=1
+              echo "BUILD_NEEDED=YES"
+            else
+              echo "BUILD_NEEDED=NO"
+            fi
+          fi
+
+          cd ..
+          echo
+        done
+
+        trim_csv() {
+          printf '%s' "$1" | sed 's/,$//'
+        }
+
+        echo "=== SUMMARY ==="
+        echo "FINAL_REPOS={{ repos | join(',') }}"
+        echo "CHANGED_REPOS=$(trim_csv "${CHANGED_REPOS}")"
+        echo "DIRTY_REPOS=$(trim_csv "${DIRTY_REPOS}")"
+        echo "MISSING_REPOS=$(trim_csv "${MISSING_REPOS}")"
+        echo "MIGRATE_REQUIRED=${MIGRATE_REQUIRED}"
+        echo "BUILD_REQUIRED=${BUILD_REQUIRED}"
+        echo "RESTART_REQUIRED=${RESTART_REQUIRED}"
+      args:
+        executable: /bin/bash
+      register: deploy_plan_result
+      changed_when: false
+
+    - name: Show deployment plan
+      ansible.builtin.debug:
+        var: deploy_plan_result.stdout_lines

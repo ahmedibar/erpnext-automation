@@ -1,0 +1,4 @@
+*.retry
+.env
+secrets/
+.ansible-venv/

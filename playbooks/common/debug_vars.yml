@@ -1,0 +1,20 @@
+- name: Show important variables
+  hosts: all
+  gather_facts: no
+
+  tasks:
+    - name: Show variables
+      ansible.builtin.debug:
+        msg:
+          - "ansible_user={{ ansible_user | default('UNDEFINED') }}"
+          - "ansible_python_interpreter={{ ansible_python_interpreter | default('UNDEFINED') }}"
+          - "bench_owner={{ bench_owner | default('UNDEFINED') }}"
+          - "bench_name={{ bench_name | default('UNDEFINED') }}"
+          - "bench_path={{ bench_path | default('UNDEFINED') }}"
+          - "sites_path={{ sites_path | default('UNDEFINED') }}"
+          - "managed_repos={{ managed_repos | default('UNDEFINED') }}"
+          - "excluded_repos={{ excluded_repos | default('UNDEFINED') }}"
+          - "default_scheduler_owner={{ default_scheduler_owner | default('UNDEFINED') }}"
+          - "scheduler_nodes={{ scheduler_nodes | default('UNDEFINED') }}"
+          - "replication_primary_host={{ replication_primary_host | default('UNDEFINED') }}"
+          - "replication_replica_host={{ replication_replica_host | default('UNDEFINED') }}"

@@ -1,0 +1,131 @@
+- name: Verify app repositories before deployment
+  hosts: "{{ target }}"
+  gather_facts: no
+
+  tasks:
+    - name: Set repo list
+      ansible.builtin.set_fact:
+        repos: >-
+          {{
+            (
+              selected_repos.split(',') | map('trim') | reject('equalto', '') | list
+              if selected_repos is defined
+              else managed_repos
+            )
+            | difference(excluded_repos | default([]))
+          }}
+
+    - name: Ensure repo list is not empty
+      ansible.builtin.assert:
+        that:
+          - repos | length > 0
+        fail_msg: "No repos selected after exclusions"
+
+    - name: Show verification context
+      ansible.builtin.debug:
+        msg:
+          - "target={{ target }}"
+          - "inventory_hostname={{ inventory_hostname }}"
+          - "bench_path={{ bench_path }}"
+          - "repos={{ repos }}"
+
+    - name: Check bench path exists
+      ansible.builtin.stat:
+        path: "{{ bench_path }}"
+      register: bench_path_stat
+
+    - name: Fail if bench path is missing
+      ansible.builtin.fail:
+        msg: "Bench path does not exist: {{ bench_path }}"
+      when: not bench_path_stat.stat.exists
+
+    - name: Check apps path exists
+      ansible.builtin.stat:
+        path: "{{ bench_path }}/apps"
+      register: apps_path_stat
+
+    - name: Fail if apps path is missing
+      ansible.builtin.fail:
+        msg: "Apps path does not exist: {{ bench_path }}/apps"
+      when: not apps_path_stat.stat.exists
+
+    - name: Check repo directories exist
+      ansible.builtin.stat:
+        path: "{{ bench_path }}/apps/{{ item }}"
+      loop: "{{ repos }}"
+      register: repo_dir_stats
+
+    - name: Fail if any repo directory is missing
+      ansible.builtin.fail:
+        msg: "Repo directory missing: {{ item.stat.path }}"
+      when: not item.stat.exists
+      loop: "{{ repo_dir_stats.results }}"
+
+    - name: Check git directories exist
+      ansible.builtin.stat:
+        path: "{{ bench_path }}/apps/{{ item }}/.git"
+      loop: "{{ repos }}"
+      register: git_dir_stats
+
+    - name: Fail if any repo is not a git repository
+      ansible.builtin.fail:
+        msg: "Not a git repository: {{ item.stat.path | regex_replace('/.git$', '') }}"
+      when: not item.stat.exists
+      loop: "{{ git_dir_stats.results }}"
+
+    - name: Get git remote origin URL
+      ansible.builtin.command: git -C "{{ bench_path }}/apps/{{ item }}" remote get-url origin
+      loop: "{{ repos }}"
+      register: git_origin_results
+      changed_when: false
+      failed_when: false
+
+    - name: Get git remote upstream URL
+      ansible.builtin.command: git -C "{{ bench_path }}/apps/{{ item }}" remote get-url upstream
+      loop: "{{ repos }}"
+      register: git_upstream_results
+      changed_when: false
+      failed_when: false
+
+    - name: Show git remotes
+      ansible.builtin.debug:
+        msg:
+          - "{{ item.item }}"
+          - "origin={{ item.stdout | default('UNDEFINED') }}"
+          - "upstream={{ (git_upstream_results.results | selectattr('item', 'equalto', item.item) | map(attribute='stdout') | first | default('UNDEFINED')) }}"
+      loop: "{{ git_origin_results.results }}"
+
+    - name: Get current git branch
+      ansible.builtin.command: git -C "{{ bench_path }}/apps/{{ item }}" rev-parse --abbrev-ref HEAD
+      loop: "{{ repos }}"
+      register: git_branch_results
+      changed_when: false
+      failed_when: false
+
+    - name: Show current git branch
+      ansible.builtin.debug:
+        msg: "{{ item.item }} branch={{ item.stdout | default('UNDEFINED') }}"
+      loop: "{{ git_branch_results.results }}"
+
+    - name: Get working tree status
+      ansible.builtin.command: git -C "{{ bench_path }}/apps/{{ item }}" status --short
+      loop: "{{ repos }}"
+      register: git_status_results
+      changed_when: false
+      failed_when: false
+
+    - name: Show working tree status
+      ansible.builtin.debug:
+        msg: >-
+          {{
+            [item.item ~ ' clean']
+            if (item.stdout_lines | default([]) | length == 0)
+            else ([item.item ~ ' has local changes'] + item.stdout_lines)
+          }}
+      loop: "{{ git_status_results.results }}"
+
+    - name: Fail if any repo has local uncommitted changes
+      ansible.builtin.fail:
+        msg: "Repo has local changes and is not safe to deploy: {{ item.item }}"
+      when: (item.stdout_lines | default([]) | length) > 0
+      loop: "{{ git_status_results.results }}"

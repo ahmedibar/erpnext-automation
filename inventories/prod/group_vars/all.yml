@@ -1,0 +1,18 @@
+bench_name: frappe-bench
+
+managed_repos:
+  - frappe
+  - erpnext
+  - healthcare
+  - hrms
+  - his
+  - rasiin_design
+  - rasiin_hr
+  - chat
+  - shaafi_mobile_app
+
+excluded_repos:
+  - frappe_s3_attachment
+
+default_scheduler_owner: app_a
+scheduler_nodes: "{{ groups['production_apps'] }}"

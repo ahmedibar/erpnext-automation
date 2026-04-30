@@ -1,0 +1,55 @@
+- name: Switch scheduler owner
+  hosts: apps
+  gather_facts: no
+  serial: 1
+
+  vars:
+    scheduler_owner: "{{ new_scheduler_owner | default(default_scheduler_owner) }}"
+
+  tasks:
+    - name: Show scheduler switch context
+      ansible.builtin.debug:
+        msg:
+          - "inventory_hostname={{ inventory_hostname }}"
+          - "scheduler_owner={{ scheduler_owner }}"
+          - "bench_path={{ bench_path }}"
+
+    - name: Disable scheduler on non-owner nodes
+      ansible.builtin.shell: |
+        cd "{{ bench_path }}"
+        bench --site all disable-scheduler
+      args:
+        executable: /bin/bash
+      when: inventory_hostname != scheduler_owner
+      register: disable_result
+      changed_when: true
+
+    - name: Show disable result
+      ansible.builtin.debug:
+        var: disable_result.stdout_lines
+      when: inventory_hostname != scheduler_owner
+
+    - name: Enable scheduler on owner node
+      ansible.builtin.shell: |
+        cd "{{ bench_path }}"
+        bench --site all enable-scheduler
+      args:
+        executable: /bin/bash
+      when: inventory_hostname == scheduler_owner
+      register: enable_result
+      changed_when: true
+
+    - name: Show enable result
+      ansible.builtin.debug:
+        var: enable_result.stdout_lines
+      when: inventory_hostname == scheduler_owner
+
+    - name: Show supervisor status
+      ansible.builtin.command: supervisorctl status
+      register: supervisor_status
+      changed_when: false
+      failed_when: false
+
+    - name: Show supervisor status output
+      ansible.builtin.debug:
+        var: supervisor_status.stdout_lines

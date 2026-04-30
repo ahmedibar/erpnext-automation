@@ -1,0 +1,148 @@
+- name: Observe app server status
+  hosts: apps
+  gather_facts: no
+
+  tasks:
+    - name: Show host summary
+      ansible.builtin.debug:
+        msg:
+          - "inventory_hostname={{ inventory_hostname }}"
+          - "ansible_host={{ ansible_host | default('UNDEFINED') }}"
+          - "ansible_user={{ ansible_user | default('UNDEFINED') }}"
+          - "bench_path={{ bench_path | default('UNDEFINED') }}"
+          - "sites_path={{ sites_path | default('UNDEFINED') }}"
+
+    - name: Check if bench path exists
+      ansible.builtin.stat:
+        path: "{{ bench_path }}"
+      register: bench_path_stat
+
+    - name: Show bench path status
+      ansible.builtin.debug:
+        msg: "bench_path exists={{ bench_path_stat.stat.exists }}"
+
+    - name: Check if sites path exists
+      ansible.builtin.stat:
+        path: "{{ sites_path }}"
+      register: sites_path_stat
+
+    - name: Show sites path status
+      ansible.builtin.debug:
+        msg: "sites_path exists={{ sites_path_stat.stat.exists }}"
+
+    - name: Get current user
+      ansible.builtin.command: whoami
+      register: whoami_result
+      changed_when: false
+
+    - name: Show current user
+      ansible.builtin.debug:
+        msg: "remote user={{ whoami_result.stdout }}"
+
+    - name: Get uptime
+      ansible.builtin.command: uptime
+      register: uptime_result
+      changed_when: false
+
+    - name: Show uptime
+      ansible.builtin.debug:
+        msg: "{{ uptime_result.stdout }}"
+
+    - name: Detect bench command
+      ansible.builtin.shell: |
+        if [ -x "{{ bench_path }}/env/bin/bench" ]; then
+          echo "{{ bench_path }}/env/bin/bench"
+        elif [ -x "/home/{{ ansible_user }}/.local/bin/bench" ]; then
+          echo "/home/{{ ansible_user }}/.local/bin/bench"
+        elif command -v bench >/dev/null 2>&1; then
+          command -v bench
+        else
+          echo "__BENCH_NOT_FOUND__"
+        fi
+      args:
+        executable: /bin/bash
+      register: bench_detect_result
+      changed_when: false
+
+    - name: Show detected bench command
+      ansible.builtin.debug:
+        msg: "bench_command={{ bench_detect_result.stdout | trim }}"
+
+    - name: Check bench version
+      ansible.builtin.shell: |
+        BENCH_CMD="{{ bench_detect_result.stdout | trim }}"
+        if [ "$BENCH_CMD" = "__BENCH_NOT_FOUND__" ]; then
+          echo "__BENCH_NOT_FOUND__"
+          exit 0
+        fi
+
+        cd "{{ bench_path }}" && "$BENCH_CMD" version 2>&1
+      args:
+        executable: /bin/bash
+      register: bench_version_result
+      changed_when: false
+      failed_when: false
+
+    - name: Show bench version
+      ansible.builtin.debug:
+        msg: >-
+          {{
+            ['bench command not found']
+            if (bench_version_result.stdout | trim) == '__BENCH_NOT_FOUND__'
+            else (bench_version_result.stdout_lines | default(['bench version returned no output']))
+          }}
+
+    - name: Detect supervisorctl command
+      ansible.builtin.shell: |
+        if command -v supervisorctl >/dev/null 2>&1; then
+          command -v supervisorctl
+        else
+          echo "__SUPERVISORCTL_NOT_FOUND__"
+        fi
+      args:
+        executable: /bin/bash
+      register: supervisorctl_detect_result
+      changed_when: false
+
+    - name: Show detected supervisorctl command
+      ansible.builtin.debug:
+        msg: "supervisorctl_command={{ supervisorctl_detect_result.stdout | trim }}"
+
+    - name: Check supervisor status
+      ansible.builtin.shell: |
+        SUPERVISORCTL_CMD="{{ supervisorctl_detect_result.stdout | trim }}"
+        if [ "$SUPERVISORCTL_CMD" = "__SUPERVISORCTL_NOT_FOUND__" ]; then
+          echo "__SUPERVISORCTL_NOT_FOUND__"
+          exit 0
+        fi
+
+        "$SUPERVISORCTL_CMD" status 2>&1
+      args:
+        executable: /bin/bash
+      register: supervisor_status_result
+      changed_when: false
+      failed_when: false
+
+    - name: Show supervisor status
+      ansible.builtin.debug:
+        msg: >-
+          {{
+            ['supervisorctl command not found']
+            if (supervisor_status_result.stdout | trim) == '__SUPERVISORCTL_NOT_FOUND__'
+            else (supervisor_status_result.stdout_lines | default(['supervisorctl returned no output']))
+          }}
+
+    - name: List apps directory
+      ansible.builtin.command: ls -1 "{{ bench_path }}/apps"
+      register: apps_dir_result
+      changed_when: false
+      failed_when: false
+
+    - name: Show apps directory
+      ansible.builtin.debug:
+        msg: >-
+          {{
+            apps_dir_result.stdout_lines
+            if apps_dir_result.rc == 0
+            else ['apps directory check failed: ' ~ (apps_dir_result.stderr | default('unknown error'))]
+          }}

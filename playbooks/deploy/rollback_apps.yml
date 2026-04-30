@@ -1,0 +1,142 @@
+- name: Roll back selected repositories
+  hosts: "{{ target }}"
+  gather_facts: no
+  serial: 1
+
+  vars:
+    rollback_source_file: "{{ rollback_file | default('/home/' ~ ansible_user ~ '/deploy_backups/latest_' ~ target ~ '.rollback') }}"
+    do_migrate: false
+    do_build: false
+    do_restart: true
+
+  tasks:
+    - name: Show rollback context
+      ansible.builtin.debug:
+        msg:
+          - "target={{ target }}"
+          - "bench_path={{ bench_path }}"
+          - "rollback_source_file={{ rollback_source_file }}"
+          - "do_migrate={{ do_migrate }}"
+          - "do_build={{ do_build }}"
+          - "do_restart={{ do_restart }}"
+
+    - name: Check rollback file exists
+      ansible.builtin.stat:
+        path: "{{ rollback_source_file }}"
+      register: rollback_file_stat
+
+    - name: Fail if rollback file is missing
+      ansible.builtin.fail:
+        msg: "Rollback file not found: {{ rollback_source_file }}"
+      when: not rollback_file_stat.stat.exists
+
+    - name: Read rollback file
+      ansible.builtin.slurp:
+        src: "{{ rollback_source_file }}"
+      register: rollback_file_content
+
+    - name: Parse rollback lines
+      ansible.builtin.set_fact:
+        rollback_lines: "{{ rollback_file_content.content | b64decode | splitlines() }}"
+
+    - name: Extract repo commit pairs
+      ansible.builtin.set_fact:
+        rollback_repo_lines: >-
+          {{
+            rollback_lines
+            | reject('match', '^(TARGET|TIME|REPOS|DO_PULL|DO_MIGRATE|DO_BUILD|DO_RESTART)=.*$')
+            | reject('equalto', '')
+            | list
+          }}
+
+    - name: Show rollback repo lines
+      ansible.builtin.debug:
+        var: rollback_repo_lines
+
+    - name: Roll back repositories to saved commits
+      ansible.builtin.shell: |
+        set -e
+        cd "{{ bench_path }}/apps"
+
+        while IFS= read -r line; do
+          app="$(printf '%s\n' "$line" | awk '{print $1}')"
+          commit="$(printf '%s\n' "$line" | awk '{print $2}')"
+
+          echo "==== ${app} ===="
+          if [ ! -d "${app}/.git" ]; then
+            echo "SKIPPED: repo directory not found"
+            continue
+          fi
+
+          cd "${app}"
+          git fetch --all --prune >/dev/null 2>&1 || true
+          git reset --hard "${commit}"
+          cd ..
+        done <<'EOF'
+        {{ rollback_repo_lines | join('\n') }}
+        EOF
+      args:
+        executable: /bin/bash
+      register: rollback_result
+      changed_when: true
+
+    - name: Show rollback result
+      ansible.builtin.debug:
+        var: rollback_result.stdout_lines
+
+    - name: Run bench migrate after rollback
+      ansible.builtin.shell: |
+        cd "{{ bench_path }}"
+        bench --site all migrate
+      args:
+        executable: /bin/bash
+      register: migrate_result
+      when: do_migrate | bool
+      changed_when: true
+
+    - name: Show migrate result
+      ansible.builtin.debug:
+        var: migrate_result.stdout_lines
+      when: do_migrate | bool
+
+    - name: Run bench build after rollback
+      ansible.builtin.shell: |
+        export NVM_DIR="$HOME/.nvm"
+        [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
+        nvm use 16 >/dev/null
+        cd "{{ bench_path }}"
+        bench build
+      args:
+        executable: /bin/bash
+      register: build_result
+      when: do_build | bool
+      changed_when: true
+
+    - name: Show build result
+      ansible.builtin.debug:
+        var: build_result.stdout_lines
+      when: do_build | bool
+
+    - name: Restart web and worker services after rollback
+      ansible.builtin.shell: |
+        supervisorctl restart frappe-bench-web:*
+        supervisorctl restart frappe-bench-workers:*
+      args:
+        executable: /bin/bash
+      register: restart_result
+      when: do_restart | bool
+      changed_when: true
+
+    - name: Show restart result
+      ansible.builtin.debug:
+        var: restart_result.stdout_lines
+      when: do_restart | bool
+
+    - name: Final supervisor status
+      ansible.builtin.command: supervisorctl status
+      register: final_status
+      changed_when: false
+
+    - name: Show final supervisor status
+      ansible.builtin.debug:
+        var: final_status.stdout_lines

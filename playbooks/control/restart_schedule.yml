@@ -1,0 +1,26 @@
+- name: Restart scheduler-related services
+  hosts: apps
+  gather_facts: no
+  serial: 1
+
+  tasks:
+    - name: Restart frappe workers group
+      ansible.builtin.shell: |
+        supervisorctl restart frappe-bench-workers:*
+      args:
+        executable: /bin/bash
+      register: restart_result
+      changed_when: true
+
+    - name: Show restart result
+      ansible.builtin.debug:
+        var: restart_result.stdout_lines
+
+    - name: Show supervisor status
+      ansible.builtin.command: supervisorctl status
+      register: supervisor_status
+      changed_when: false
+
+    - name: Show supervisor status output
+      ansible.builtin.debug:
+        var: supervisor_status.stdout_lines

@@ -1,0 +1,77 @@
+- name: Check MariaDB replication health
+  hosts: db_replicas
+  gather_facts: no
+
+  vars:
+    replication_lag_threshold: 60
+
+  tasks:
+    - name: Show replica context
+      ansible.builtin.debug:
+        msg:
+          - "inventory_hostname={{ inventory_hostname }}"
+          - "ansible_host={{ ansible_host }}"
+          - "ansible_user={{ ansible_user }}"
+          - "replication_lag_threshold={{ replication_lag_threshold }}"
+
+    - name: Read replication health fields
+      ansible.builtin.shell: |
+        mysql -e "SHOW SLAVE STATUS\G" 2>/dev/null | awk -F': ' '
+          /Slave_IO_Running:/ {print "Slave_IO_Running=" $2}
+          /Slave_SQL_Running:/ {print "Slave_SQL_Running=" $2}
+          /Seconds_Behind_Master:/ {print "Seconds_Behind_Master=" $2}
+          /Last_IO_Error:/ {print "Last_IO_Error=" $2}
+          /Last_SQL_Error:/ {print "Last_SQL_Error=" $2}
+          /Master_Host:/ {print "Master_Host=" $2}
+          /Slave_SQL_Running_State:/ {print "Slave_SQL_Running_State=" $2}
+        '
+      args:
+        executable: /bin/bash
+      register: replication_health_result
+      changed_when: false
+      failed_when: false
+      become: true
+
+    - name: Show replication health output
+      ansible.builtin.debug:
+        var: replication_health_result.stdout_lines
+
+    - name: Build replication health map
+      ansible.builtin.set_fact:
+        replication_health_map: "{{ replication_health_map | default({}) | combine({ item.split('=', 1)[0]: item.split('=', 1)[1] | default('') }) }}"
+      loop: "{{ replication_health_result.stdout_lines | default([]) }}"
+      when: "'=' in item"
+
+    - name: Show parsed replication health map
+      ansible.builtin.debug:
+        var: replication_health_map
+
+    - name: Fail if replica IO thread is not running
+      ansible.builtin.fail:
+        msg: "Replica IO thread is not running"
+      when: replication_health_map.Slave_IO_Running | default('No') != 'Yes'
+
+    - name: Fail if replica SQL thread is not running
+      ansible.builtin.fail:
+        msg: "Replica SQL thread is not running"
+      when: replication_health_map.Slave_SQL_Running | default('No') != 'Yes'
+
+    - name: Fail if replica lag is NULL
+      ansible.builtin.fail:
+        msg: "Replica lag is NULL, replication may not be healthy"
+      when: replication_health_map.Seconds_Behind_Master | default('NULL') == 'NULL'
+
+    - name: Fail if replica lag exceeds threshold
+      ansible.builtin.fail:
+        msg: "Replica lag is too high: {{ replication_health_map.Seconds_Behind_Master }} seconds"
+      when: (replication_health_map.Seconds_Behind_Master | int) > (replication_lag_threshold | int)
+
+    - name: Show final replication check result
+      ansible.builtin.debug:
+        msg:
+          - "Replication health check passed"
+          - "Master_Host={{ replication_health_map.Master_Host | default('UNKNOWN') }}"
+          - "Slave_IO_Running={{ replication_health_map.Slave_IO_Running | default('UNKNOWN') }}"
+          - "Slave_SQL_Running={{ replication_health_map.Slave_SQL_Running | default('UNKNOWN') }}"
+          - "Seconds_Behind_Master={{ replication_health_map.Seconds_Behind_Master | default('UNKNOWN') }}"
+          - "Slave_SQL_Running_State={{ replication_health_map.Slave_SQL_Running_State | default('UNKNOWN') }}"

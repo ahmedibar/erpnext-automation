@@ -1,0 +1,5 @@
+mariadb_port: 3306
+
+replication_user: repl
+replication_primary_host: "{{ hostvars['db_a'].ansible_host }}"
+replication_replica_host: "{{ hostvars['db_b'].ansible_host }}"

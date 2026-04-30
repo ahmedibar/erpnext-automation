@@ -1,0 +1,4 @@
+bench_owner: "{{ ansible_user }}"
+bench_python: "{{ ansible_python_interpreter }}"
+bench_path: "/home/{{ bench_owner }}/{{ bench_name }}"
+sites_path: "{{ bench_path }}/sites"

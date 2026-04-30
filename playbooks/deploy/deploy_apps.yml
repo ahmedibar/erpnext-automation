@@ -1,0 +1,194 @@
+- name: Controlled deploy
+  hosts: "{{ target }}"
+  gather_facts: no
+  serial: 1
+
+  vars:
+    do_pull: true
+    do_migrate: false
+    do_build: false
+    do_restart: true
+
+  tasks:
+    - name: Set repo list
+      ansible.builtin.set_fact:
+        repos: >-
+          {{
+            (
+              selected_repos.split(',') | map('trim') | reject('equalto', '') | list
+              if selected_repos is defined
+              else managed_repos
+            )
+            | difference(excluded_repos | default([]))
+          }}
+
+    - name: Ensure repo list is not empty
+      ansible.builtin.assert:
+        that:
+          - repos | length > 0
+        fail_msg: "No repos selected after applying exclusions"
+
+    - name: Build repo tag for rollback filename
+      ansible.builtin.set_fact:
+        repo_tag: "{{ repos | join('-') | regex_replace('[^A-Za-z0-9._-]', '_') | truncate(80, True, '') }}"
+
+    - name: Build timestamp
+      ansible.builtin.shell: date +%F_%H-%M-%S
+      args:
+        executable: /bin/bash
+      register: deploy_stamp
+      changed_when: false
+
+    - name: Set rollback paths
+      ansible.builtin.set_fact:
+        backup_dir: "/home/{{ ansible_user }}/deploy_backups"
+        rollback_file: "/home/{{ ansible_user }}/deploy_backups/{{ deploy_stamp.stdout }}_{{ target }}_{{ repo_tag }}.rollback"
+        latest_rollback_file: "/home/{{ ansible_user }}/deploy_backups/latest_{{ target }}.rollback"
+        deploy_history_file: "/home/{{ ansible_user }}/deploy_backups/deploy_history.log"
+
+    - name: Show deploy plan
+      ansible.builtin.debug:
+        msg:
+          - "Target: {{ target }}"
+          - "Repos: {{ repos }}"
+          - "do_pull={{ do_pull }}"
+          - "do_migrate={{ do_migrate }}"
+          - "do_build={{ do_build }}"
+          - "do_restart={{ do_restart }}"
+          - "Rollback file: {{ rollback_file }}"
+          - "Latest rollback pointer: {{ latest_rollback_file }}"
+
+    - name: Ensure backup directory exists
+      ansible.builtin.file:
+        path: "{{ backup_dir }}"
+        state: directory
+        mode: "0755"
+
+    - name: Save current commits for rollback
+      ansible.builtin.shell: |
+        set -e
+        {
+          echo "TARGET={{ target }}"
+          echo "TIME={{ deploy_stamp.stdout }}"
+          echo "REPOS={{ repos | join(',') }}"
+          echo "DO_PULL={{ do_pull }}"
+          echo "DO_MIGRATE={{ do_migrate }}"
+          echo "DO_BUILD={{ do_build }}"
+          echo "DO_RESTART={{ do_restart }}"
+          echo ""
+          cd "{{ bench_path }}/apps"
+          for app in {{ repos | join(' ') }}; do
+            if [ -d "$app/.git" ]; then
+              cd "$app"
+              echo "$app $(git rev-parse HEAD)"
+              cd ..
+            fi
+          done
+        } > "{{ rollback_file }}"
+        cp "{{ rollback_file }}" "{{ latest_rollback_file }}"
+      args:
+        executable: /bin/bash
+      register: rollback_save_result
+      changed_when: true
+
+    - name: Append deploy history entry
+      ansible.builtin.shell: |
+        echo "{{ deploy_stamp.stdout }} | target={{ target }} | repos={{ repos | join(',') }} | rollback={{ rollback_file }}" >> "{{ deploy_history_file }}"
+      args:
+        executable: /bin/bash
+      changed_when: true
+
+    - name: Show saved rollback file
+      ansible.builtin.debug:
+        msg:
+          - "Rollback file created: {{ rollback_file }}"
+          - "Latest rollback file updated: {{ latest_rollback_file }}"
+
+    - name: Pull selected repos
+      ansible.builtin.shell: |
+        set -e
+        cd "{{ bench_path }}/apps"
+        for app in {{ repos | join(' ') }}; do
+          if [ -d "$app/.git" ]; then
+            cd "$app"
+            BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+            if git remote get-url upstream >/dev/null 2>&1; then
+              REMOTE_NAME="upstream"
+            else
+              REMOTE_NAME="origin"
+            fi
+            echo "==== $app ===="
+            git pull "$REMOTE_NAME" "$BRANCH"
+            cd ..
+          else
+            echo "==== $app ===="
+            echo "SKIPPED: repo directory not found"
+          fi
+        done
+      args:
+        executable: /bin/bash
+      register: pull_result
+      when: do_pull | bool
+      changed_when: "'Already up to date.' not in pull_result.stdout"
+
+    - name: Show pull result
+      ansible.builtin.debug:
+        var: pull_result.stdout_lines
+      when: do_pull | bool
+
+    - name: Run bench migrate
+      ansible.builtin.shell: |
+        cd "{{ bench_path }}"
+        bench --site all migrate
+      args:
+        executable: /bin/bash
+      register: migrate_result
+      when: do_migrate | bool
+      changed_when: true
+
+    - name: Show migrate result
+      ansible.builtin.debug:
+        var: migrate_result.stdout_lines
+      when: do_migrate | bool
+
+    - name: Run bench build
+      ansible.builtin.shell: |
+        export NVM_DIR="$HOME/.nvm"
+        [ -s "$NVM_DIR/nvm.sh" ] && . "$NVM_DIR/nvm.sh"
+        nvm use 16 >/dev/null
+        cd "{{ bench_path }}"
+        bench build
+      args:
+        executable: /bin/bash
+      register: build_result
+      when: do_build | bool
+      changed_when: true
+
+    - name: Show build result
+      ansible.builtin.debug:
+        var: build_result.stdout_lines
+      when: do_build | bool
+
+    - name: Restart web and worker services
+      ansible.builtin.shell: |
+        supervisorctl restart frappe-bench-web:*
+        supervisorctl restart frappe-bench-workers:*
+      args:
+        executable: /bin/bash
+      register: restart_result
+      when: do_restart | bool
+      changed_when: true
+
+    - name: Show restart result
+      ansible.builtin.debug:
+        var: restart_result.stdout_lines
+      when: do_restart | bool
+
+    - name: Final supervisor status
+      ansible.builtin.command: supervisorctl status
+      register: final_status
+      changed_when: false
+
+    - name: Show final supervisor status
+      ansible.builtin.debug:
+        var: final_status.stdout_lines
